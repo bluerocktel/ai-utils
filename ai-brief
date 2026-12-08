@@ -916,10 +916,16 @@ else
         | sort -n | head -n 1 | cut -d' ' -f2-)
 fi
 
-if [ -z "$BRIEF_FILE" ] || [ ! -f "$BRIEF_FILE" ]; then
-    usage
-    echo ""
-    echo "No .md brief file found in $BRIEFS_DIR"
+# An empty briefs/ is the normal state on a timer: exit 0 and say nothing, or
+# every sweep writes into cron.log. A human at a terminal still gets one line.
+if [ -z "$BRIEF_FILE" ]; then
+    if [ -t 1 ]; then
+        echo "No .md brief file found in $BRIEFS_DIR"
+    fi
+    exit 0
+fi
+if [ ! -f "$BRIEF_FILE" ]; then
+    echo "Brief file vanished before it could be read: $BRIEF_FILE" >&2
     exit 1
 fi
 
