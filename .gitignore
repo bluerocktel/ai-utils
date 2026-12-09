@@ -1,2 +1,4 @@
 config
 .playwright-mcp/
+__pycache__/
+*.pyc
