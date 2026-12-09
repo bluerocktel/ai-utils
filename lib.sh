@@ -469,12 +469,18 @@ depends_on_from_task() {
     # Keep only characters that can occur in a task filename, so backticks,
     # quotes, brackets and emphasis markers cannot leak into the slug and make
     # dep_satisfied() search for "*_`slug.md`.task.md", which can never match.
+    # A first token that says "no parent" (none, -, n/a, na, null, nil, any
+    # case) prints nothing, exactly like an empty section: a human writing
+    # "none (review first)" as a note must not leave the task blocked forever
+    # on a parent called "none".
     awk '
         /^## Depends-on/ { found = 1; next }
         found && /^##/   { exit }
         found && /^[^#]/ {
             dep = $1
             gsub(/[^A-Za-z0-9._-]/, "", dep)
+            low = tolower(dep)
+            if (low == "none" || low == "-" || low == "na" || low == "null" || low == "nil") exit
             if (dep != "") { print dep; exit }
         }
     ' "$1"

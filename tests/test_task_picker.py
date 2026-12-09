@@ -117,6 +117,27 @@ class TaskPickerTests(PickerHarness, unittest.TestCase):
         (self.tasks / '.auth-cooldown-alpha').touch()
         self.assertIn(f'would claim: {third}', self.call('--dry-run').stdout)
 
+    def test_no_parent_words_mean_no_dependency(self):
+        # 'none (review first)' once blocked a task forever on a parent
+        # called 'none'. Each of these words must read as an empty section.
+        for word in ('none (review by a human first)', '-', 'N/A', 'null', 'nil', '`none`'):
+            with self.subTest(word=word):
+                for f in self.inbox.glob('*.md'):
+                    f.unlink()
+                task = self.task('rooted', 'beta', f'\n## Depends-on\n{word}\n')
+                self.assertIn(f'would claim: {task}', self.call('--dry-run').stdout)
+                blocked = subprocess.run(
+                    ['bash', '-c', f'source "{self.root}/lib.sh"; INBOX="{self.inbox}"; '
+                                   'DONE_DIR="$TASKS_DIR/done"; blocked_inbox_tasks'],
+                    env=self.env, capture_output=True, text=True)
+                self.assertEqual(blocked.returncode, 0, blocked.stderr)
+                self.assertEqual(blocked.stdout, '')
+
+    def test_real_parent_named_like_a_word_prefix_still_blocks(self):
+        # Only the whole token is a no-parent word: 'none-cleanup' is a slug.
+        self.task('child', 'beta', '\n## Depends-on\nnone-cleanup\n')
+        self.assertIn('would claim: (nothing eligible)', self.call('--dry-run').stdout)
+
     def test_parent_result_preamble_does_not_satisfy_running_dependency(self):
         child = self.task('child', 'beta', '\n## Depends-on\nparent\n')
         run = self.tasks / 'run'

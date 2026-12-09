@@ -253,6 +253,14 @@ join reads as a single dependency and the second parent is **silently
 discarded**. The task then starts before work it needs has finished, and the
 failure surfaces as a mysterious quality problem in an unrelated task.
 
+A first token that says "no parent" (`none`, `-`, `n/a`, `na`, `null`, `nil`,
+any case, after the usual stripping of backticks and quotes) reads as an empty
+section. Added 2026-12-08 after a human wrote `none (review first; nothing here
+is approved)` as a note: the token `none` became a parent that could never
+exist, and the task sat blocked as a dead chain. Only the WHOLE token counts,
+so `none-cleanup` is still a slug. No task in the tree used one of these words
+before the change, so nothing that already resolved a parent changed.
+
 If you ever need a real join, it is a change to `depends_on_from_task`, the
 `dep_satisfied` check, `locate_dep_slug`, the dashboard, and the decomposition
 prompt. Do not half-build it by relaxing only the prompt.
