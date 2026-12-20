@@ -51,25 +51,62 @@ age_days() {
     echo $(( (NOW - m) / 86400 ))
 }
 
+# Every git call that may write objects goes through git_s, which points
+# GIT_OBJECT_DIRECTORY at a per-repository scratch directory (REPO_OBJ) with
+# the real object directory as an alternate to read from. merge-tree
+# --write-tree and commit-tree then write only there, and the repository
+# gains nothing, not even an unreachable blob.
+REPO_OBJ="" REAL_OBJ=""
+git_s() {
+    GIT_OBJECT_DIRECTORY="$REPO_OBJ" GIT_ALTERNATE_OBJECT_DIRECTORIES="$REAL_OBJ" git "$@"
+}
+
 # Files that conflict when <a> and <b> are merged, one per line.
 #   merge_conflicts <repo> <a> <b>   0 clean, 1 conflicts, 2 git error
-# merge-tree --write-tree writes the merged trees and blobs; pointing
-# GIT_OBJECT_DIRECTORY at a scratch directory, with the real one as an
-# alternate to read from, keeps every one of those writes out of the
-# repository.
 merge_conflicts() {
-    local repo="$1" a="$2" b="$3" objdir tmpobj out rc=0
-    objdir=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/objects \
-        || return 2
-    tmpobj=$(mktemp -d "$SCRATCH/obj.XXXXXX")
-    out=$(GIT_OBJECT_DIRECTORY="$tmpobj" GIT_ALTERNATE_OBJECT_DIRECTORIES="$objdir" \
-        git -C "$repo" merge-tree --write-tree --name-only --no-messages "$a" "$b" 2>/dev/null) || rc=$?
-    rm -rf "$tmpobj"
+    local repo="$1" a="$2" b="$3" out rc=0
+    # One side contains the other: a fast-forward, no conflict possible. Not
+    # only a shortcut: the merged tree would then be an EXISTING object, and
+    # git "freshens" an existing object (rewrites its mtime) even in an
+    # alternate, which is a write into the repository.
+    if git -C "$repo" merge-base --is-ancestor "$a" "$b" 2>/dev/null \
+        || git -C "$repo" merge-base --is-ancestor "$b" "$a" 2>/dev/null; then
+        return 0
+    fi
+    out=$(git_s -C "$repo" merge-tree --write-tree --name-only --no-messages "$a" "$b" 2>/dev/null) || rc=$?
     case "$rc" in
         0) return 0 ;;
         1) printf '%s\n' "$out" | tail -n +2 | grep -v '^$' || true; return 1 ;;
         *) return 2 ;;
     esac
+}
+
+# Replay <commits> (oldest first) onto <onto>, the way a rebase would, in the
+# scratch object directory. Prints the replayed tip on success, the
+# conflicting files of the first commit that does not apply otherwise.
+#   replay_onto <repo> <onto> <commit>...   0 clean, 1 conflicts, 2 git error
+# Needed because the user pulls with --rebase: the base then holds the
+# branch's earlier commits under new hashes, a plain merge of the branch
+# brings the old copies back and conflicts with the new ones, and only the
+# branch's own commits are the work to land.
+replay_onto() {
+    local repo="$1" tip="$2" c out rc tree
+    shift 2
+    for c in "$@"; do
+        rc=0
+        out=$(git_s -C "$repo" merge-tree --write-tree --name-only --no-messages \
+            --merge-base "$c^" "$tip" "$c" 2>/dev/null) || rc=$?
+        case "$rc" in
+            0) ;;
+            1) printf '%s\n' "$out" | tail -n +2 | grep -v '^$' || true; return 1 ;;
+            *) return 2 ;;
+        esac
+        tree=$(printf '%s\n' "$out" | head -n 1)
+        tip=$(GIT_AUTHOR_NAME=ai-housekeep GIT_AUTHOR_EMAIL=ai-housekeep@localhost \
+              GIT_COMMITTER_NAME=ai-housekeep GIT_COMMITTER_EMAIL=ai-housekeep@localhost \
+              git_s -C "$repo" commit-tree "$tree" -p "$tip" -m replay </dev/null 2>/dev/null) || return 2
+    done
+    printf '%s\n' "$tip"
 }
 
 # ── Queue scan: task keys in flight and in review/, once for all branches ──
@@ -130,30 +167,50 @@ if [ -d "$PROJECTS_DIR" ]; then
         done < <(git -C "$top" worktree list --porcelain 2>/dev/null | awk '
             /^worktree /{p=substr($0,10)} /^branch refs\/heads\//{print p "\t" substr($0,19)}')
 
-        ready=()
+        REAL_OBJ=$(git -C "$top" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/objects
+        REPO_OBJ=$(mktemp -d "$SCRATCH/obj.XXXXXX")
+
+        # ready: branch names; ready_tip: what lands on the base for each
+        # (the branch itself, or its replay when it carries stale copies).
+        ready=() ready_tip=()
         while IFS= read -r key; do
             [ -n "$key" ] || continue
             br="ai/$key"
             base=$(branch_base "$top" "$key" "$pbase")
             action=$(worktree_action "$top" "$key" "$base" "${LIVE[$key]:-0}" "${REVIEW_N[$key]:-0}")
-            commits=$(git -C "$top" cherry "$base" "$br" 2>/dev/null | grep -c '^+' || true)
+            # Own commits: those with no patch-equivalent in the base. Any
+            # other commit the base cannot reach is a stale copy of work the
+            # base already has under another hash (pull --rebase).
+            mapfile -t own < <(git -C "$top" cherry "$base" "$br" 2>/dev/null | awk '/^\+/{print $2}')
+            commits=${#own[@]}
+            reachable=$(git -C "$top" rev-list --count "$base..$br" 2>/dev/null || echo 0)
+            stale=$(( reachable > commits ? reachable - commits : 0 ))
             files='[]'
-            conflicts=false conflict_files='[]'
+            conflicts=false conflict_files='[]' tip="$br"
             if [ "$commits" -gt 0 ]; then
-                files=$(git -C "$top" diff --name-only "$base...$br" 2>/dev/null | jq -Rsc 'split("\n")|map(select(.!=""))')
-                rc=0; cf=$(merge_conflicts "$top" "$base" "$br") || rc=$?
+                rc=0
+                if [ "$stale" -eq 0 ]; then
+                    files=$(git -C "$top" diff --name-only "$base...$br" 2>/dev/null | jq -Rsc 'split("\n")|map(select(.!=""))')
+                    cf=$(merge_conflicts "$top" "$base" "$br") || rc=$?
+                else
+                    files=$(for c in "${own[@]}"; do
+                                git -C "$top" diff-tree --no-commit-id --name-only -r --root "$c" 2>/dev/null
+                            done | sort -u | jq -Rsc 'split("\n")|map(select(.!=""))')
+                    cf=$(replay_onto "$top" "$base" "${own[@]}") || rc=$?
+                    [ "$rc" -eq 0 ] && tip="$cf"
+                fi
                 [ "$rc" -eq 1 ] && conflicts=true && conflict_files=$(printf '%s' "$cf" | jq -Rsc 'split("\n")|map(select(.!=""))')
                 [ "$rc" -eq 2 ] && conflicts=null
             fi
-            [ "$action" = merge ] && [ "$conflicts" = false ] && ready+=("$br")
+            [ "$action" = merge ] && [ "$conflicts" = false ] && ready+=("$br") && ready_tip+=("$tip")
             last=$(git -C "$top" log -1 --format='%cs %s' "$br" 2>/dev/null || true)
             jq -cn --arg p "$proj" --arg repo "$top" --arg br "$br" --arg base "$base" \
-                --arg act "$action" --argjson c "$commits" --argjson files "$files" \
+                --arg act "$action" --argjson c "$commits" --argjson st "$stale" --argjson files "$files" \
                 --argjson conf "$conflicts" --argjson cfiles "$conflict_files" \
                 --arg last "$last" --arg out "${OUTSIDE[$br]:-}" \
                 --argjson live "${LIVE[$key]:-0}" --argjson rev "${REVIEW_N[$key]:-0}" \
                 'def opt: if . == "" then null else . end;
-                {project:$p, repo:$repo, branch:$br, base:$base, state:$act, commits:$c,
+                {project:$p, repo:$repo, branch:$br, base:$base, state:$act, commits:$c, stale_commits:$st,
                   last_commit:$last, files:$files, conflicts_with_base:$conf,
                   conflict_files:$cfiles, conflicts_with:[], tasks_in_flight:$live,
                   tasks_in_review:$rev, checked_out_at:($out|opt)}' >> "$BRANCHES"
@@ -165,11 +222,12 @@ if [ -d "$PROJECTS_DIR" ]; then
         n=${#ready[@]}
         for ((i = 0; i < n; i++)); do
             for ((j = i + 1; j < n; j++)); do
-                rc=0; merge_conflicts "$top" "${ready[$i]}" "${ready[$j]}" >/dev/null || rc=$?
+                rc=0; merge_conflicts "$top" "${ready_tip[$i]}" "${ready_tip[$j]}" >/dev/null || rc=$?
                 [ "$rc" -eq 1 ] || continue
                 printf '%s\t%s\t%s\n' "$top" "${ready[$i]}" "${ready[$j]}" >> "$SCRATCH/pairs.tsv"
             done
         done
+        rm -rf "$REPO_OBJ"
     done
 fi
 
@@ -300,7 +358,8 @@ def tilde: sub("^" + env.HOME; "~");
 "READY TO MERGE",
 (none([.branches[] | select(.state == "merge") |
    "  " + .project + "  " + .branch + " -> " + .base + "  (" + (.commits|tostring) + " commit"
-   + (if .commits == 1 then "" else "s" end) + ", " + (.files|length|tostring) + " files)"
+   + (if .commits == 1 then "" else "s" end) + ", " + (.files|length|tostring) + " files"
+   + (if (.stale_commits // 0) > 0 then ", " + (.stale_commits|tostring) + " stale: rebase before merging" else "" end) + ")"
    + (if .conflicts_with_base == true then "  CONFLICTS with " + .base + ": " + (.conflict_files|join(", "))
       elif .conflicts_with_base == null then "  conflict check failed"
       elif (.conflicts_with|length) > 0 then "  conflicts with " + (.conflicts_with|join(", "))

@@ -620,7 +620,7 @@ error body could plausibly contain is **broad**, not strong.
   repositories.** Added 2026-12-16 so a routine can prepare a clean-up (merge,
   delete, promote) without a human re-running the same checks by hand; the
   judgment of whether a suggestion is still true belongs to that routine, not
-  here. Four things to keep right:
+  here. Five things to keep right:
   - **The conflict check must not write objects.** `git merge-tree
     --write-tree` writes the merged trees and blobs, so `merge_conflicts`
     points `GIT_OBJECT_DIRECTORY` at a scratch directory with the real one as
@@ -639,6 +639,23 @@ error body could plausibly contain is **broad**, not strong.
     which maps `""` to `null`.
   - **Rows read back with `read` are joined by `\x1f`**, for the same reason as
     dtask point 6: an empty leading field joined by a tab is swallowed.
+  - **A branch carrying STALE copies is judged on its own commits, replayed.**
+    Added 2026-12-20. The user pulls with `--rebase`, so the base ends up with
+    a branch's earlier commits under new hashes, and a branch cut before that
+    still carries the old copies. A plain merge brings them back and conflicts
+    with the new ones: all six ready brteladmin branches read as conflicting,
+    with ~53 files each, for one real commit of two to eight files, and four of
+    them applied cleanly once rebased. So the own commits (`git cherry` `+`)
+    are replayed onto the base with `merge-tree --merge-base <c>^` plus
+    `commit-tree`, in the same scratch object directory, the files are those
+    commits' files, `stale_commits` counts the rest, and the pair check uses
+    the replayed tip. A branch with no stale copy keeps the plain merge check,
+    unchanged. Also: `merge_conflicts` returns clean without calling
+    `merge-tree` when one side contains the other, because the merged tree is
+    then an EXISTING object and git freshens (re-stamps the mtime of) an
+    existing object even in an alternate. That was a latent write in the
+    original version, only invisible because no fixture branch started from
+    its current base; the test now has one, and fails without the shortcut.
 
 ## Worktree isolation (`## Isolation: worktree`)
 

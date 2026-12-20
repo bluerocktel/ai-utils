@@ -73,6 +73,29 @@ git -C "$REPO" cherry-pick ai/merged-m >/dev/null
 git -C "$REPO" cherry-pick ai/sibling >/dev/null
 git -C "$REPO" worktree add -q "$HOME/Projects/demo-sibling" ai/sibling 2>/dev/null
 
+# A branch built on work main later received under NEW hashes (the user
+# pulls with --rebase): stale-r carries the old copy of 'early' plus its own
+# commit. main then edits the same file again, so a plain merge of stale-r
+# conflicts on rewrite.txt, while its own commit alone applies cleanly.
+git -C "$REPO" checkout -q -b old-base main
+printf 'early\n' > "$REPO/rewrite.txt"
+git -C "$REPO" add -A && git -C "$REPO" commit -q -m early
+git -C "$REPO" checkout -q -b ai/stale-r
+printf 'r\n' > "$REPO/new-r.txt"
+git -C "$REPO" add -A && git -C "$REPO" commit -q -m stale-r
+git -C "$REPO" checkout -q main
+# main moves first, so the cherry-pick below gets a NEW hash (onto the old
+# parent it would recreate the identical commit).
+printf 'unrelated\n' > "$REPO/other.txt"
+git -C "$REPO" add -A && git -C "$REPO" commit -q -m 'main unrelated'
+git -C "$REPO" cherry-pick old-base >/dev/null
+printf 'later\n' > "$REPO/rewrite.txt"
+git -C "$REPO" commit -q -am 'main moves rewrite.txt on'
+git -C "$REPO" branch -q -D old-base
+# fresh-f starts from the current main: merged raw against stale-r it would
+# conflict on rewrite.txt, against stale-r's replay it must not.
+branch fresh-f new-f.txt 'f'
+
 # Queue state: wait-w has a task in flight; a review task with a proposal
 # and a dependent that is therefore dead; a failing precondition, and a
 # stale marker whose task left the inbox.
@@ -124,8 +147,8 @@ br() { jq -c --arg b "ai/$1" '.branches[] | select(.branch == $b)' <<< "$out"; }
 field() { jq -r "$2" <<< "$(br "$1")"; }
 
 # ── 2. Branch states ───────────────────────────────────────────────────────
-[ "$(jq '.branches|length' <<< "$out")" = 7 ] || fail "expected 7 branches"
-for b in ready-a ready-b ready-c vs-base; do
+[ "$(jq '.branches|length' <<< "$out")" = 9 ] || fail "expected 9 branches"
+for b in ready-a ready-b ready-c vs-base stale-r fresh-f; do
     [ "$(field "$b" .state)" = merge ] || fail "$b should be ready to merge, got $(field "$b" .state)"
 done
 [ "$(field merged-m .state)" = done ] || fail "cherry-picked branch should read as merged (patch-equivalent)"
@@ -147,6 +170,16 @@ done
 [ "$(field ready-c '.conflicts_with|length')" = 0 ] || fail "ready-c conflicts with nothing"
 # A branch that conflicts with its base is left out of the pair check.
 [ "$(field vs-base '.conflicts_with|length')" = 0 ] || fail "vs-base must not be pair-checked"
+
+# Stale copies: counted apart, left out of files, and the conflict check is
+# made on the replay of the branch's own commits, not on a plain merge.
+[ "$(field stale-r .commits)" = 1 ] || fail "stale-r should count 1 own commit"
+[ "$(field stale-r .stale_commits)" = 1 ] || fail "stale-r should count 1 stale commit"
+[ "$(field stale-r '.files|join(",")')" = new-r.txt ] || fail "stale-r files must be its own commit's only"
+[ "$(field stale-r .conflicts_with_base)" = false ] || fail "stale-r's own commit applies cleanly on main"
+[ "$(field stale-r '.conflicts_with|length')" = 0 ] || fail "stale-r pair check must use its replay"
+[ "$(field fresh-f '.conflicts_with|length')" = 0 ] || fail "fresh-f pair check must use stale-r's replay"
+[ "$(field ready-c .stale_commits)" = 0 ] || fail "a branch with no stale copy reports 0"
 
 # Recorded base wins over the project's.
 git -C "$REPO" config branch.ai/ready-c.aiBase ai/ready-a
@@ -187,6 +220,7 @@ sg() { jq -r --arg f "$1.md" ".suggestions[] | select(.file == \$f) | $2" <<< "$
 # ── 7. Text form carries the same facts ────────────────────────────────────
 grep -q 'ai/ready-a -> main.*conflicts with ai/ready-b' "$tmp/text" || fail "text: pair conflict missing"
 grep -q 'ai/vs-base -> main.*CONFLICTS with main: file.txt' "$tmp/text" || fail "text: base conflict missing"
+grep -q 'ai/stale-r -> main  (1 commit, 1 files, 1 stale: rebase before merging)$' "$tmp/text" || fail "text: stale note missing"
 grep -q 'ai/sibling  (checked out at ~/Projects/demo-sibling, keep)' "$tmp/text" || fail "text: sibling keep missing"
 grep -q 'follow-a.md .*waits on ai/ready-a' "$tmp/text" || fail "text: waits-on missing"
 grep -q "follow-x.md .*origin task missing" "$tmp/text" || fail "text: origin task location missing"

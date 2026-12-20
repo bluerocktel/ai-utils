@@ -355,6 +355,10 @@ for branches and repositories, and every project for the rest:
   base, and which other ready branches it conflicts with (each merges cleanly
   alone, but not one after the other). "Merged" means patch-equivalent, the
   same rule `dtask` uses, and the base is the one recorded for the branch.
+  A branch that still carries copies of commits its base already has under
+  other hashes (after a `pull --rebase`) is marked `N stale: rebase before
+  merging`; its files and conflicts are those of its own commits, replayed
+  onto the base the way a rebase would.
 - **OTHER UNMERGED BRANCHES**: branches whose brief still has a task in flight
   or in review.
 - **MERGED, CAN BE DELETED**: branches with nothing left to merge. A branch
