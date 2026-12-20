@@ -62,6 +62,7 @@ That is the whole architectural bet: the previous generation had `~/tasks/` and
 | `ai-history` | per-project history and current state. Facts rebuilt on each run; one cached agent paragraph in `$TASKS_DIR/.history/`, its only write. |
 | `ai-ask` | ask one agent about its own work, from its charter and its routines' state. One agent call, writes nothing. |
 | `ai-housekeep` | read-only clean-up facts: mergeable and conflicting `ai/` branches, merged ones to delete, repo ahead/behind, what each suggestion waits on, review/ and stuck inbox. No agent call, writes nothing. |
+| `ai-cleanup` | carry out an approved clean-up (merge after tests, promote, delete) from the clean-up routine's snapshot and `ai-housekeep`. No agent call. Without `--apply`, read-only. |
 | `ai-propose` | draft the task-file fix for a task in `review/` (started by `ai-task`, detached); `--apply` applies the checked edits. Writes only `review/<task>.proposal[.json]` and, on `--apply`, the task files of that brief. |
 | `agents/CONTRACT.md` | the agent-layer contract: layout, headers, the three permission levels, and a worked example. **The only thing under `agents/`:** this repo ships no agents, see The agent layer. |
 | `<agents-root>/<agent>/AGENT.md` | one agent's charter: `## Domain`, `## Sources`, `## Permission-Ceiling`. Lives wherever `agents_dir` resolves. |
@@ -656,6 +657,30 @@ error body could plausibly contain is **broad**, not strong.
     existing object even in an alternate. That was a latent write in the
     original version, only invisible because no fixture branch started from
     its current base; the test now has one, and fails without the shortcut.
+- **`ai-cleanup` carries out, it never judges.** Added 2026-12-20, so an
+  approved clean-up runs the same way every time instead of being re-typed by
+  an agent. Six things to keep right:
+  - **Suggestions only on a verdict, branches only on facts.** A suggestion
+    moves only on the routine snapshot's `v=` AND when its file still hashes
+    to the snapshot's `sha=`: a file edited after it was judged is a
+    different file. Branches have nothing to judge, so they come from a fresh
+    `ai-housekeep`, not from the snapshot (whose branch lines may predate a
+    fix in `ai-housekeep`, as on the day this was written).
+  - **The plan id is the approval's anchor.** Numbers are positions in a
+    plan; the facts can move between printing and applying. `--apply` without
+    the matching `--plan` id is refused, so "go 1-5" cannot name other items.
+  - **Merge with `--no-commit`, test, then commit or `merge --abort`.** That
+    is what makes a failing test free: the tree goes back exactly as it was,
+    with no `reset`. Do not move the tests after the commit.
+  - **The lock is every project of the repository, held for the whole merge
+    and its tests,** for gotcha 3's reason; `lock_repo` must not be called in
+    `$( )`, where the fd would be taken and released by the subshell.
+  - **One failure stops that repository's remaining merges,** since they would
+    land on a base the human has not looked at yet.
+  - **Deleting is `rm` for good, by the user's choice.** The hash check is
+    what stands in for an undo.
+  `tests/test_cleanup.sh` covers each of these; the failing-test abort, the
+  hash check, the lock and the rebase were each checked by mutation.
 
 ## Worktree isolation (`## Isolation: worktree`)
 

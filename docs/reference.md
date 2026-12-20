@@ -26,12 +26,14 @@ Requires `bash`, `tmux`, `jq`, `flock`, `timeout`, and each provider's CLI on
 | `ai-history` | `ai-history` | What was done on a project and where it stands. Facts are rebuilt on each run; only the summary paragraph is written by an agent and cached. | `PROJECT`, `--facts`, `--refresh`, `-n N` |
 | `ai-propose` | `ai-propose` | Draft the task-file fix for a task in `review/`, and apply it on request. Started by `ai-task` automatically; install the symlink only to run it by hand. | `SLUG`, `--apply SLUG`, `--context SLUG` |
 | `ai-housekeep` | `ai-housekeep` | Read-only clean-up facts: branches ready to merge and what conflicts, merged branches to delete, repositories ahead or behind, what each suggestion waits on, review/ and stuck inbox tasks. No agent call, writes nothing. | `--json` |
+| `ai-cleanup` | `ai-cleanup` | Carry out an approved clean-up: merge ready branches after their tests pass, promote or delete suggestions as the clean-up routine judged them, delete merged branches. No agent call. Without `--apply` it only prints the plan. | `--plan ID --apply N`, `--except N`, `--dry-run`, `--no-tests` |
 | `ai-ask` | `ai-ask` | Ask one agent a question about its own work, answered from its charter and its routines' state. Writes nothing. | `AGENT QUESTION`, `AGENT --context` |
 
 Supporting files: `lib.sh` (shared helpers, sourced, names no vendor) and
 `providers/<runner>.sh` (the only files that name a vendor).
 
-Only `init`, `dtask`, `ai-agent`, `ai-housekeep`, `ai-history --facts` and
+Only `init`, `dtask`, `ai-agent`, `ai-housekeep`, `ai-cleanup` without
+`--apply` (or with `--dry-run`), `ai-history --facts` and
 `ai-scheduled --dry-run` are safe to point at a tree you care about while
 testing: they make no agent call and move no task. `ai-history` and `ai-ask`
 make one agent call but move no task either: `ai-history` writes only its
@@ -378,6 +380,62 @@ temporary object directory, so the repository does not even gain a loose
 object. It does not judge whether a suggestion is still true in the code:
 that is the job of a routine that reads this output.
 
+## ai-cleanup
+
+```sh
+ai-cleanup                                  # the numbered plan; changes nothing
+ai-cleanup --plan 5094b51e --apply all      # carry it all out
+ai-cleanup --plan 5094b51e --apply 1-4,9 --except 3
+ai-cleanup --plan 5094b51e --apply all --dry-run
+```
+
+Carries out a clean-up that has already been decided. Suggestions follow the
+verdicts in the clean-up routine's snapshot
+(`scheduled/.state/<cleanup_snapshot_job>.snapshot.md`); branches follow a
+fresh `ai-housekeep`. It judges nothing itself.
+
+The plan is numbered in a fixed order (merges, promotions, suggestion
+deletions, branch deletions, orphan proposals) and carries an id, a hash of
+its lines. `--apply` needs that id and refuses a plan that changed since it
+was printed, so a number can never name another item.
+
+- **merge**: a branch ready to merge and clean against its base. When it
+  carries stale copies it is rebased first. Then `git merge --no-ff
+  --no-commit`, each test file its own commits touched (`*Test.php`,
+  `test_*`, `*_test.*`, `*.test.*`, `*.spec.*`) is run through the project's
+  `## Merge Test Command` (`{path}` is replaced by the file, run from the
+  repository top, capped by `test_timeout_min`), and the merge is committed
+  only when all pass. A failure runs `git merge --abort`, which leaves the
+  tree as it was, and stops that repository's remaining merges. A project
+  with no `## Merge Test Command` is refused unless `--no-tests` is given.
+  Before merging it checks the checkout is on the base branch, has no
+  uncommitted change, and is not behind its upstream (as of the last fetch),
+  and it holds the project lock of every project in that repository, so it
+  never merges while `ai-task` works there: a busy lock skips the item.
+- **launch** / **after-merge**: the suggestion moves to
+  `inbox/<date>_<slug>.md` under the inbox lock, only if its file still
+  hashes to what the routine judged. `after-merge` waits for its branch to be
+  merged, earlier in the same run or before.
+- **delete**: the suggestion is removed for good, with the same hash check.
+- **delete-branch**: `git branch -d` (never `-D`) and its config section.
+- **orphan**: a `review/<task>.proposal` whose task left `review/`.
+
+`fix+launch`, `ask`, conflicting branches and review tasks are listed under
+FOR YOU and never carried out. It never pushes, pulls, fetches, resets or
+skips a hook. Every action is appended to `$TASKS_DIR/.cleanup/log`, and the
+run ends with what is left for you (pushes, decisions). Exit `0` when every
+selected item was carried out, `1` when one was skipped, `2` on a usage error.
+
+Example project line:
+
+```
+## Merge Test Command: docker exec -w /var/www/app workspace sh -c "vendor/bin/pest {path}"
+```
+
+Configuration: `cleanup_snapshot_job` (default `pipeline-cleanup-prep`),
+`cleanup_snapshot_max_hours` (default `48`: an older snapshot leaves
+suggestions out of the plan), `test_timeout_min`.
+
 ## ai-ask
 
 ```sh
@@ -536,4 +594,5 @@ bash tests/test_history.sh                 # ai-history
 bash tests/test_agents_view.sh             # dtask AGENTS section
 bash tests/test_ask.sh                     # ai-ask
 bash tests/test_housekeep.sh               # ai-housekeep
+bash tests/test_cleanup.sh                 # ai-cleanup
 ```

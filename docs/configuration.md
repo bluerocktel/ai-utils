@@ -80,6 +80,16 @@ $EDITOR config                # at least set default_runner=
 | `ask_runner` | unset | Runner that answers `ai-ask AGENT "question"`. Unset: `default_runner`. One call per question; nothing is written. An auth failure is reported and pauses nothing. | [reference: ai-ask](reference.md#ai-ask) |
 | `ask_model` | unset | Model for those answers. Unset: the CLI's own default model. | |
 
+### Carrying out a clean-up (`ai-cleanup`)
+
+| Key | Default | What it controls | More |
+|---|---|---|---|
+| `cleanup_snapshot_job` | `pipeline-cleanup-prep` | The clean-up routine whose snapshot (`scheduled/.state/<job>.snapshot.md`) gives the verdicts on suggestions. | [reference: ai-cleanup](reference.md#ai-cleanup) |
+| `cleanup_snapshot_max_hours` | `48` | Older than this, the snapshot's verdicts are not carried out: suggestions are listed for you instead. Branches do not depend on it. | |
+
+Merges also use `test_timeout_min` for each test file, and the project file's
+`## Merge Test Command`.
+
 ### Agent layer
 
 | Key | Default | What it controls | More |

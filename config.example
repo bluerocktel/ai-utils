@@ -164,3 +164,11 @@ brain_root=$HOME/Brain
 
 # Model for those answers. Unset means the CLI's own default model.
 # ask_model=sonnet
+
+# ── Carrying out a clean-up (ai-cleanup) ────────────────────────────────────
+# The clean-up routine whose snapshot gives ai-cleanup its verdicts on
+# suggestions (scheduled/.state/<job>.snapshot.md).
+# cleanup_snapshot_job=pipeline-cleanup-prep
+
+# Older than this many hours, that snapshot's verdicts are not carried out.
+# cleanup_snapshot_max_hours=48

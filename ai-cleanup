@@ -1,0 +1,440 @@
+#!/bin/bash
+# ai-cleanup: carry out an approved pipeline clean-up. No agent call.
+#
+# The JUDGMENT is made elsewhere: the clean-up routine's snapshot (one line
+# per item, `<id> | v=<verdict> | ... | sha=<8 hex>`) says what to do with
+# each suggestion, and a fresh `ai-housekeep --json` says which branches are
+# ready to merge or merged. This script only turns those decisions into a
+# numbered plan, and carries out the numbers the human approves.
+#
+# Usage:
+#   ai-cleanup                                 Print the numbered plan. Changes nothing.
+#   ai-cleanup --plan ID --apply 1-5,7         Carry out those items of plan ID.
+#   ai-cleanup --plan ID --apply all --except 4
+#   ... --dry-run                              With --apply: print, run nothing.
+#   ... --no-tests                             Merge without running tests.
+#
+# The plan ID is a hash of the plan's lines: if anything changed since the
+# plan was printed (a new suggestion, a branch merged by hand), the numbers
+# may name other items, so a mismatched ID is refused.
+#
+# What it carries out:
+#   merge          rebase first when the branch carries stale copies, then
+#                  merge --no-ff --no-commit, run the branch's own test files
+#                  with the project's `## Merge Test Command` ({path} is
+#                  replaced by each file), commit when all pass, merge --abort
+#                  otherwise. Under the project lock(s) of the repository.
+#   launch         suggestion -> inbox/<date>_<slug>.md, under inbox.lock.
+#   after-merge    same, once the branch it waits on is merged.
+#   delete         suggestion removed for good.
+#   delete-branch  git branch -d (never -D), then its config section.
+#   orphan         a review/ .proposal whose task left review/, removed.
+# Never: push, pull, fetch, reset, --no-verify, or any fix+launch/ask/review
+# item; those are listed for the human.
+set -euo pipefail
+
+SCRIPT_DIR="$(dirname "$(realpath "$0")")"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/lib.sh"
+load_config
+
+SNAP_JOB="${cleanup_snapshot_job:-pipeline-cleanup-prep}"
+SNAPSHOT="$SCHED_STATE_DIR/$SNAP_JOB.snapshot.md"
+SNAP_MAX_H="${cleanup_snapshot_max_hours:-48}"
+case "$SNAP_MAX_H" in ''|*[!0-9]*) SNAP_MAX_H=48 ;; esac
+TEST_TIMEOUT_MIN="${test_timeout_min:-20}"
+case "$TEST_TIMEOUT_MIN" in ""|*[!0-9.]*|0) TEST_TIMEOUT_MIN=20 ;; esac
+CLEANUP_DIR="$TASKS_DIR/.cleanup"
+LOG="$CLEANUP_DIR/log"
+
+PLAN_ARG="" APPLY="" EXCEPT="" DRY=0 NO_TESTS=0
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --plan) PLAN_ARG="${2:-}"; shift 2 ;;
+        --apply) APPLY="${2:-}"; shift 2 ;;
+        --except) EXCEPT="${2:-}"; shift 2 ;;
+        --dry-run) DRY=1; shift ;;
+        --no-tests) NO_TESTS=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "ai-cleanup: unknown argument '$1' (try --help)" >&2; exit 2 ;;
+    esac
+done
+if [ -n "$APPLY" ] && [ -z "$PLAN_ARG" ]; then
+    echo "ai-cleanup: --apply needs --plan ID (run ai-cleanup first to see the plan)" >&2; exit 2
+fi
+if [ -z "$APPLY" ] && { [ -n "$EXCEPT" ] || [ "$DRY" -eq 1 ] || [ -n "$PLAN_ARG" ]; }; then
+    echo "ai-cleanup: --plan, --except and --dry-run go with --apply" >&2; exit 2
+fi
+
+SCRATCH=$(mktemp -d)
+trap 'rm -rf "$SCRATCH"' EXIT
+US=$'\x1f'
+
+# ── Facts ──────────────────────────────────────────────────────────────────
+HK="$SCRATCH/hk.json"
+"$SCRIPT_DIR/ai-housekeep" --json > "$HK" 2>"$SCRATCH/hk.err" || {
+    echo "ai-cleanup: ai-housekeep failed:" >&2; cat "$SCRATCH/hk.err" >&2; exit 1; }
+
+# ── The routine's verdicts ─────────────────────────────────────────────────
+declare -A VERDICT SHA
+SNAP_STATE=missing SNAP_AGE_H=""
+if [ -f "$SNAPSHOT" ]; then
+    SNAP_AGE_H=$(( ($(date +%s) - $(stat -c %Y "$SNAPSHOT")) / 3600 ))
+    SNAP_STATE=fresh
+    [ "$SNAP_AGE_H" -le "$SNAP_MAX_H" ] || SNAP_STATE=stale
+    while IFS= read -r line; do
+        id=$(printf '%s' "$line" | awk -F' [|] ' '{print $1}')
+        case "$id" in s:*|r:*) ;; *) continue ;; esac
+        v=$(printf '%s' "$line" | sed -n 's/.*| v=\([^ |]*\).*/\1/p')
+        s=$(printf '%s' "$line" | sed -n 's/.*| sha=\([0-9a-f-]*\).*/\1/p')
+        VERDICT[$id]="$v"; SHA[$id]="$s"
+    done < "$SNAPSHOT"
+fi
+
+sha8() { sha256sum "$1" | cut -c1-8; }
+
+# ── The plan ───────────────────────────────────────────────────────────────
+# Items are rows of fields joined by $US: kind, then kind-specific fields.
+# The ORDER is fixed (merges, launches, deletions, branch deletions,
+# orphans, each sorted), so the same facts always give the same numbers.
+ITEMS=() FORYOU=()
+
+# Merges: ready, and clean against their base.
+while IFS=$'\t' read -r proj repo br base stale others; do
+    [ -n "$br" ] || continue
+    ITEMS+=("merge$US$proj$US$repo$US$br$US$base$US$stale$US$others")
+done < <(jq -r '.branches[] | select(.state == "merge" and .conflicts_with_base == false)
+    | [.project, .repo, .branch, .base, (.stale_commits // 0 | tostring),
+       (.conflicts_with | join(","))] | @tsv' "$HK" | sort -t$'\t' -k1,1 -k3,3)
+while IFS=$'\t' read -r proj br base why; do
+    [ -n "$br" ] && FORYOU+=("$proj  $br -> $base: $why")
+done < <(jq -r '.branches[] | select(.state == "merge" and .conflicts_with_base != false)
+    | [.project, .branch, .base,
+       (if .conflicts_with_base == true then "conflicts: " + (.conflict_files | join(", "))
+        else "conflict check failed" end)] | @tsv' "$HK" | sort)
+
+# Suggestions, from the routine's verdicts.
+SUGG_LAUNCH=() SUGG_DELETE=()
+if [ -d "$SUGGEST_DIR" ]; then
+    for f in "$SUGGEST_DIR"/*.md; do
+        [ -f "$f" ] || continue
+        slug=$(basename "$f" .md)
+        v="${VERDICT[s:$slug]:-}"
+        if [ -z "$v" ]; then
+            [ "$SNAP_STATE" = missing ] || FORYOU+=("suggestion $slug: not judged yet")
+            continue
+        fi
+        if [ "$SNAP_STATE" = stale ]; then
+            FORYOU+=("suggestion $slug: $v, but the verdict is ${SNAP_AGE_H}h old: re-run the routine")
+            continue
+        fi
+        case "$v" in
+            launch) SUGG_LAUNCH+=("launch$US$slug$US${SHA[s:$slug]:-}$US") ;;
+            after-merge:*) SUGG_LAUNCH+=("after-merge$US$slug$US${SHA[s:$slug]:-}$US${v#after-merge:}") ;;
+            delete) SUGG_DELETE+=("delete$US$slug$US${SHA[s:$slug]:-}") ;;
+            *) FORYOU+=("suggestion $slug: $v (see the routine's report)") ;;
+        esac
+    done
+fi
+ITEMS+=("${SUGG_LAUNCH[@]}" "${SUGG_DELETE[@]}")
+for id in "${!VERDICT[@]}"; do
+    case "$id" in r:*) [ -f "$REVIEW_DIR/${id#r:}.md" ] && FORYOU+=("review ${id#r:}: ${VERDICT[$id]} (fix it, then ai-task --unblock ${id#r:})") ;; esac
+done
+
+# Merged branches.
+while IFS=$'\t' read -r proj repo br; do
+    [ -n "$br" ] && ITEMS+=("delete-branch$US$proj$US$repo$US$br")
+done < <(jq -r '.branches[] | select(.state == "done" and .checked_out_at == null)
+    | [.project, .repo, .branch] | @tsv' "$HK" | sort -t$'\t' -k1,1 -k3,3)
+
+# Orphan proposals: their task is no longer in review/.
+if [ -d "$REVIEW_DIR" ]; then
+    for p in "$REVIEW_DIR"/*.proposal; do
+        [ -f "$p" ] || continue
+        t=$(basename "$p" .proposal)
+        [ -f "$REVIEW_DIR/$t.md" ] || ITEMS+=("orphan$US$t")
+    done
+fi
+
+if [ "${#FORYOU[@]}" -gt 0 ]; then
+    mapfile -t FORYOU < <(printf '%s\n' "${FORYOU[@]}" | sort)
+fi
+
+describe() {  # describe <item>  ->  one plan line, without the number
+    local kind a b c d e f
+    IFS="$US" read -r kind a b c d e f <<< "$1"
+    case "$kind" in
+        merge)
+            printf 'merge          %s  %s -> %s' "$a" "$c" "$d"
+            [ "$e" -gt 0 ] && printf '  (rebase first: %s stale)' "$e"
+            [ -n "$f" ] && printf '  (conflicts with %s)' "$f"
+            ;;
+        launch)        printf 'launch         %s' "$a" ;;
+        after-merge)   printf 'after-merge    %s  (once %s is merged)' "$a" "$c" ;;
+        delete)        printf 'delete         %s' "$a" ;;
+        delete-branch) printf 'delete-branch  %s  %s' "$a" "$c" ;;
+        orphan)        printf 'orphan         review/%s.proposal' "$a" ;;
+    esac
+}
+
+PLAN_TEXT="$SCRATCH/plan.txt"
+: > "$PLAN_TEXT"
+for i in "${!ITEMS[@]}"; do
+    printf '%d. %s\n' "$((i + 1))" "$(describe "${ITEMS[$i]}")" >> "$PLAN_TEXT"
+done
+PLAN_ID=$(cat "$PLAN_TEXT" | sha256sum | cut -c1-8)
+
+if [ -z "$APPLY" ]; then
+    echo "ai-cleanup  $(date '+%Y-%m-%d %H:%M')  plan $PLAN_ID"
+    case "$SNAP_STATE" in
+        missing) echo "No routine snapshot ($SNAPSHOT): suggestions are not handled." ;;
+        stale) echo "The routine's snapshot is ${SNAP_AGE_H}h old (max ${SNAP_MAX_H}h): suggestions are not handled." ;;
+        fresh) echo "Verdicts from the routine's snapshot, ${SNAP_AGE_H}h old." ;;
+    esac
+    echo
+    echo "CARRY OUT"
+    if [ -s "$PLAN_TEXT" ]; then sed 's/^/  /' "$PLAN_TEXT"; else echo "  (nothing)"; fi
+    echo
+    echo "FOR YOU"
+    if [ "${#FORYOU[@]}" -gt 0 ]; then printf '  - %s\n' "${FORYOU[@]}"; else echo "  (nothing)"; fi
+    if [ -s "$PLAN_TEXT" ]; then
+        echo
+        echo "To carry out: ai-cleanup --plan $PLAN_ID --apply all   (or --apply 1-3,5, --except 4, --dry-run)"
+    fi
+    exit 0
+fi
+
+# ── Apply ──────────────────────────────────────────────────────────────────
+if [ "$PLAN_ARG" != "$PLAN_ID" ]; then
+    echo "ai-cleanup: the plan changed since $PLAN_ARG (now $PLAN_ID): run ai-cleanup again and re-check the numbers." >&2
+    exit 1
+fi
+N=${#ITEMS[@]}
+
+expand_numbers() {  # "1-3,5" or "all" -> one number per line
+    local spec="$1" part lo hi
+    if [ "$spec" = all ]; then seq 1 "$N"; return; fi
+    IFS=, read -ra parts <<< "$spec"
+    for part in "${parts[@]}"; do
+        case "$part" in
+            *-*) lo=${part%-*} hi=${part#*-} ;;
+            *) lo=$part hi=$part ;;
+        esac
+        case "$lo$hi" in ''|*[!0-9]*) echo "ai-cleanup: bad number '$part'" >&2; return 1 ;; esac
+        [ "$lo" -ge 1 ] && [ "$hi" -le "$N" ] && [ "$lo" -le "$hi" ] \
+            || { echo "ai-cleanup: '$part' is outside 1-$N" >&2; return 1; }
+        seq "$lo" "$hi"
+    done
+}
+declare -A SELECTED
+sel=$(expand_numbers "$APPLY") || exit 2
+for n in $sel; do SELECTED[$n]=1; done
+if [ -n "$EXCEPT" ]; then
+    exc=$(expand_numbers "$EXCEPT") || exit 2
+    for n in $exc; do unset "SELECTED[$n]"; done
+fi
+[ "${#SELECTED[@]}" -gt 0 ] || { echo "ai-cleanup: nothing selected"; exit 0; }
+
+[ "$DRY" -eq 1 ] || mkdir -p "$CLEANUP_DIR"
+DONE_N=0 SKIP_N=0
+SUMMARY=() PUSHES=()
+
+log() {  # log <n> <result> <text>
+    printf '%s. %s: %s\n' "$1" "$2" "$3"
+    [ "$DRY" -eq 1 ] || printf '%s | plan %s | %s | %s | %s\n' \
+        "$(date '+%Y-%m-%d %H:%M')" "$PLAN_ID" "$1" "$2" "$3" >> "$LOG"
+}
+ok() { DONE_N=$((DONE_N + 1)); log "$1" "$( [ "$DRY" -eq 1 ] && echo 'would do' || echo done)" "$2"; }
+skip() { SKIP_N=$((SKIP_N + 1)); log "$1" SKIPPED "$2"; SUMMARY+=("$1. skipped: $2"); }
+exec 3>&1   # the terminal, even where a call's own output is captured
+run() {  # print in a dry run, run otherwise
+    if [ "$DRY" -eq 1 ]; then printf '   would run: %s\n' "$*" >&3; return 0; fi
+    "$@"
+}
+
+# Every project whose working directory is in <repo>: ai-task locks on the
+# canonical project name, and two project files may share one repository.
+repo_projects() {
+    local top="$1" pf p wd t
+    for pf in "$PROJECTS_DIR"/*.md; do
+        [ -f "$pf" ] || continue
+        p=$(basename "$pf" .md)
+        wd=$(project_working_dir "$p") || continue
+        t=$(git -C "$wd" rev-parse --show-toplevel 2>/dev/null) || continue
+        [ "$t" = "$top" ] && printf '%s\n' "$p"
+    done
+}
+# Never call it in $( ): the lock is an open fd, and a subshell would take it
+# and release it on exit. The busy project, on failure, is left in BUSY.
+LOCK_FDS=() BUSY=""
+lock_repo() {
+    local top="$1" p fd
+    BUSY=""
+    [ "$DRY" -eq 1 ] && return 0
+    mkdir -p "$LOCK_DIR"
+    for p in $(repo_projects "$top"); do
+        exec {fd}>"$LOCK_DIR/$p.lock"
+        if ! flock -n "$fd"; then
+            exec {fd}>&-
+            unlock_repo
+            BUSY="$p"
+            return 1
+        fi
+        LOCK_FDS+=("$fd")
+    done
+}
+unlock_repo() {
+    local fd
+    for fd in "${LOCK_FDS[@]}"; do exec {fd}>&-; done
+    LOCK_FDS=()
+}
+
+is_test_file() {
+    case "$(basename "$1")" in
+        *Test.php|test_*|*_test.*|*.test.*|*.spec.*) return 0 ;;
+    esac
+    return 1
+}
+
+declare -A MERGED_NOW STOPPED_REPO
+CUR_REPO=""
+finish_repo() { [ -n "$CUR_REPO" ] && unlock_repo; CUR_REPO=""; }
+
+do_merge() {
+    local n="$1" proj="$2" top="$3" br="$4" base="$5" stale="$6" cur behind tmpl files f out rc wtl
+    if [ -n "${STOPPED_REPO[$top]:-}" ]; then
+        skip "$n" "$br: $(basename "$top") stopped earlier (${STOPPED_REPO[$top]})"; return; fi
+    if [ "$CUR_REPO" != "$top" ]; then
+        finish_repo
+        if ! lock_repo "$top"; then
+            STOPPED_REPO[$top]="project $BUSY is busy (a task is running)"; skip "$n" "$br: project $BUSY is busy (a task is running)"; return; fi
+        CUR_REPO="$top"
+    fi
+    cur=$(git -C "$top" branch --show-current 2>/dev/null || true)
+    if [ "$cur" != "$base" ]; then
+        skip "$n" "$br: $(basename "$top") is on '$cur', not on its base '$base'"; return; fi
+    if [ -n "$(git -C "$top" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+        STOPPED_REPO[$top]="uncommitted changes"; skip "$n" "$br: $(basename "$top") has uncommitted changes"; return; fi
+    behind=$(git -C "$top" rev-list --count "$base..$base@{u}" 2>/dev/null || echo 0)
+    if [ "$behind" -gt 0 ]; then
+        STOPPED_REPO[$top]="$base is $behind behind its upstream: pull first"; skip "$n" "$br: $base is $behind behind its upstream: pull first"; return; fi
+    # Captured, not piped into grep -q: under pipefail an early grep exit
+    # makes the pipeline fail (SIGPIPE), which would read as "not checked out".
+    wtl=$(git -C "$top" worktree list --porcelain)
+    if grep -qxF "branch refs/heads/$br" <<< "$wtl"; then
+        skip "$n" "$br: checked out in a worktree"; return; fi
+    tmpl=$(project_field "$proj" 'Merge Test Command')
+    if [ -z "$tmpl" ] && [ "$NO_TESTS" -eq 0 ]; then
+        skip "$n" "$br: project $proj has no ## Merge Test Command (add one, or pass --no-tests)"; return; fi
+
+    if [ "$stale" -gt 0 ]; then
+        if ! run git -C "$top" rebase --quiet "$base" "$br" > "$SCRATCH/out" 2>&1; then
+            git -C "$top" rebase --abort >/dev/null 2>&1 || true
+            git -C "$top" switch -q "$base" >/dev/null 2>&1 || true
+            STOPPED_REPO[$top]="rebase of $br conflicts"; skip "$n" "$br: rebase onto $base conflicts: $(grep -m3 -i conflict "$SCRATCH/out" | tr '\n' ' ')"; return
+        fi
+        run git -C "$top" switch -q "$base"
+    fi
+
+    # The branch's own test files that still exist after the merge.
+    files=()
+    if [ "$DRY" -eq 1 ] && [ "$stale" -gt 0 ]; then
+        mapfile -t files < <(git -C "$top" cherry "$base" "$br" | awk '/^\+/{print $2}' \
+            | xargs -r -n1 git -C "$top" diff-tree --no-commit-id --name-only -r --root | sort -u)
+    else
+        mapfile -t files < <(git -C "$top" diff --name-only --diff-filter=d "$base...$br")
+    fi
+    local tests=()
+    for f in "${files[@]}"; do is_test_file "$f" && tests+=("$f"); done
+
+    if ! run git -C "$top" merge --quiet --no-ff --no-commit "$br" > "$SCRATCH/out" 2>&1; then
+        git -C "$top" merge --abort >/dev/null 2>&1 || true
+        STOPPED_REPO[$top]="merge of $br failed"; skip "$n" "$br: merge failed: $(head -n3 "$SCRATCH/out" | tr '\n' ' ')"; return
+    fi
+    if [ "$NO_TESTS" -eq 0 ]; then
+        for f in "${tests[@]}"; do
+            case "$f" in *[!A-Za-z0-9._/-]*)
+                [ "$DRY" -eq 1 ] || git -C "$top" merge --abort >/dev/null 2>&1 || true
+                STOPPED_REPO[$top]="test path '$f' has characters the template cannot carry; merge aborted"; skip "$n" "$br: test path '$f' has characters the template cannot carry; merge aborted"; return ;;
+            esac
+            if [ "$DRY" -eq 1 ]; then
+                printf '   would test: %s\n' "${tmpl//\{path\}/$f}"; continue; fi
+            rc=0
+            (cd "$top" && timeout "${TEST_TIMEOUT_MIN}m" bash -c "${tmpl//\{path\}/$f}") > "$SCRATCH/test.out" 2>&1 </dev/null || rc=$?
+            if [ "$rc" -ne 0 ]; then
+                git -C "$top" merge --abort >/dev/null 2>&1 || true
+                STOPPED_REPO[$top]="test $f failed"
+                [ "$rc" -eq 124 ] && out="timed out after ${TEST_TIMEOUT_MIN}m" || out="failed (exit $rc)"
+                skip "$n" "$br: test $f $out; merge aborted, tree as before"
+                echo "   --- last lines of the test output ---"; tail -n 15 "$SCRATCH/test.out" | sed 's/^/   /'
+                return
+            fi
+        done
+    fi
+    if ! run git -C "$top" commit --quiet --no-edit > "$SCRATCH/out" 2>&1; then
+        git -C "$top" merge --abort >/dev/null 2>&1 || true
+        STOPPED_REPO[$top]="commit of $br refused"; skip "$n" "$br: commit refused: $(head -n3 "$SCRATCH/out" | tr '\n' ' '); merge aborted"; return
+    fi
+    MERGED_NOW[$br]=1
+    if [ "$NO_TESTS" -eq 1 ]; then ok "$n" "$br merged into $base (tests not run: --no-tests)"
+    elif [ "${#tests[@]}" -eq 0 ]; then ok "$n" "$br merged into $base (it touches no test file)"
+    else ok "$n" "$br merged into $base (${#tests[@]} test file(s) passed)"; fi
+    PUSHES+=("$(basename "$top") $base")
+}
+
+promote() {
+    local n="$1" kind="$2" slug="$3" sha="$4" wait="$5" src dst state
+    src="$SUGGEST_DIR/$slug.md"
+    [ -f "$src" ] || { skip "$n" "$slug: no longer in suggestions/"; return; }
+    [ "$(sha8 "$src")" = "$sha" ] || { skip "$n" "$slug: changed since the routine judged it"; return; }
+    if [ "$kind" = after-merge ] && [ -z "${MERGED_NOW[$wait]:-}" ]; then
+        state=$(jq -r --arg b "$wait" '[.branches[] | select(.branch == $b) | .state][0] // "gone"' "$HK")
+        if [ "$state" != done ] && [ "$state" != gone ]; then
+            skip "$n" "$slug: $wait is not merged"; return; fi
+    fi
+    dst="$INBOX/$(date +%F)_$slug.md"
+    [ -e "$dst" ] && { skip "$n" "$slug: $(basename "$dst") already in inbox/"; return; }
+    if [ "$DRY" -eq 1 ]; then printf '   would run: mv -n %s %s (under inbox.lock)\n' "$src" "$dst"; ok "$n" "$slug would be promoted"; return; fi
+    mkdir -p "$LOCK_DIR" "$INBOX"
+    flock "$LOCK_DIR/inbox.lock" mv -n "$src" "$dst"
+    if [ -f "$dst" ] && [ ! -f "$src" ]; then ok "$n" "$slug promoted to inbox/$(basename "$dst")"
+    else skip "$n" "$slug: move did not happen"; fi
+}
+
+for n in $(printf '%s\n' "${!SELECTED[@]}" | sort -n); do
+    IFS="$US" read -r kind a b c d e f <<< "${ITEMS[$((n - 1))]}"
+    [ "$kind" = merge ] || finish_repo
+    case "$kind" in
+        merge) do_merge "$n" "$a" "$b" "$c" "$d" "$e" ;;
+        launch|after-merge) promote "$n" "$kind" "$a" "$b" "$c" ;;
+        delete)
+            src="$SUGGEST_DIR/$a.md"
+            if [ ! -f "$src" ]; then skip "$n" "$a: no longer in suggestions/"
+            elif [ "$(sha8 "$src")" != "$b" ]; then skip "$n" "$a: changed since the routine judged it"
+            else run rm -f "$src"; ok "$n" "suggestion $a deleted"; fi ;;
+        delete-branch)
+            if lock_repo "$b"; then
+                if run git -C "$b" branch -q -d "$c" > "$SCRATCH/out" 2>&1; then
+                    run git -C "$b" config --remove-section "branch.$c" >/dev/null 2>&1 || true
+                    ok "$n" "$c deleted in $(basename "$b")"
+                else skip "$n" "$c: $(head -n1 "$SCRATCH/out")"; fi
+                unlock_repo
+            else skip "$n" "$c: project $BUSY is busy"; fi ;;
+        orphan)
+            run rm -f "$REVIEW_DIR/$a.proposal" "$REVIEW_DIR/$a.proposal.json"
+            ok "$n" "orphan proposal $a removed" ;;
+    esac
+done
+finish_repo
+
+echo
+echo "Done: $DONE_N, skipped: $SKIP_N$( [ "$DRY" -eq 1 ] && echo ' (dry run: nothing changed)')"
+if [ "${#PUSHES[@]}" -gt 0 ]; then
+    echo "Left for you, push:"
+    printf '%s\n' "${PUSHES[@]}" | sort -u | while read -r r b; do echo "  $r: $b"; done
+fi
+if [ "${#FORYOU[@]}" -gt 0 ]; then
+    echo "Left for you, decisions: ${#FORYOU[@]} (run ai-cleanup to see them)"
+fi
+[ "$SKIP_N" -eq 0 ]
