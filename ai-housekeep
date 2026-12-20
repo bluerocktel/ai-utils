@@ -1,0 +1,340 @@
+#!/bin/bash
+# ai-housekeep: the facts a pipeline clean-up needs, in one read-only pass.
+#
+# What can be merged, what conflicts, what can be deleted, which suggestions
+# wait on an unmerged branch, what sits in review/ and why the inbox is stuck.
+# These are the checks a human otherwise runs by hand before saying "merge
+# these, promote those". The judgment (is this suggestion still true in the
+# code? is it a duplicate?) is NOT made here: a routine reads this output and
+# makes it, so the facts stay deterministic and testable offline.
+#
+# Read-only, like dtask: no agent call, no file moved, nothing written into
+# $TASKS_DIR or into any repository. GIT_OPTIONAL_LOCKS=0 stops `git status`
+# from refreshing an index, and the conflict check writes its merge objects
+# into a temporary object directory (the repository's own objects are only
+# read, as an alternate), so not even an unreachable blob is left behind.
+# Upstream counts come from the last fetch: this script never fetches.
+#
+# Usage:
+#   ai-housekeep             Text report
+#   ai-housekeep --json      The same facts as one JSON document
+#
+# Scope: every project whose file declares ## Isolation: worktree, since only
+# those have ai/<key> branches to merge. Suggestions, review/ and inbox/ are
+# reported for every project.
+set -euo pipefail
+
+SCRIPT_DIR="$(dirname "$(realpath "$0")")"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/lib.sh"
+load_config
+
+FORMAT=text
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --json) FORMAT=json; shift ;;
+        -h|--help)
+            sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'
+            exit 0 ;;
+        *) echo "ai-housekeep: unknown argument '$1' (try --help)" >&2; exit 2 ;;
+    esac
+done
+
+export GIT_OPTIONAL_LOCKS=0
+NOW=$(date +%s)
+SCRATCH=$(mktemp -d)
+trap 'rm -rf "$SCRATCH"' EXIT
+
+age_days() {
+    local m
+    m=$(stat -c %Y "$1" 2>/dev/null) || { echo 0; return; }
+    echo $(( (NOW - m) / 86400 ))
+}
+
+# Files that conflict when <a> and <b> are merged, one per line.
+#   merge_conflicts <repo> <a> <b>   0 clean, 1 conflicts, 2 git error
+# merge-tree --write-tree writes the merged trees and blobs; pointing
+# GIT_OBJECT_DIRECTORY at a scratch directory, with the real one as an
+# alternate to read from, keeps every one of those writes out of the
+# repository.
+merge_conflicts() {
+    local repo="$1" a="$2" b="$3" objdir tmpobj out rc=0
+    objdir=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/objects \
+        || return 2
+    tmpobj=$(mktemp -d "$SCRATCH/obj.XXXXXX")
+    out=$(GIT_OBJECT_DIRECTORY="$tmpobj" GIT_ALTERNATE_OBJECT_DIRECTORIES="$objdir" \
+        git -C "$repo" merge-tree --write-tree --name-only --no-messages "$a" "$b" 2>/dev/null) || rc=$?
+    rm -rf "$tmpobj"
+    case "$rc" in
+        0) return 0 ;;
+        1) printf '%s\n' "$out" | tail -n +2 | grep -v '^$' || true; return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
+# ── Queue scan: task keys in flight and in review/, once for all branches ──
+declare -A LIVE REVIEW_N
+for dir in "$INBOX" "$RUN_DIR" "$REVIEW_DIR"; do
+    [ -d "$dir" ] || continue
+    for f in "$dir"/*.md; do
+        [ -f "$f" ] || continue
+        k=$(worktree_key "$f" 2>/dev/null) || continue
+        if [ "$dir" = "$REVIEW_DIR" ]; then
+            REVIEW_N[$k]=$(( ${REVIEW_N[$k]:-0} + 1 ))
+        else
+            LIVE[$k]=$(( ${LIVE[$k]:-0} + 1 ))
+        fi
+    done
+done
+
+REPOS="$SCRATCH/repos.jsonl"
+BRANCHES="$SCRATCH/branches.jsonl"
+SUGG="$SCRATCH/suggestions.jsonl"
+REVIEW="$SCRATCH/review.jsonl"
+BLOCKED="$SCRATCH/blocked.jsonl"
+PRECOND="$SCRATCH/preconditions.jsonl"
+: > "$REPOS"; : > "$BRANCHES"; : > "$SUGG"; : > "$REVIEW"; : > "$BLOCKED"; : > "$PRECOND"
+
+# ── Repositories and their ai/ branches ────────────────────────────────────
+declare -A SEEN_TOP
+if [ -d "$PROJECTS_DIR" ]; then
+    for pf in "$PROJECTS_DIR"/*.md; do
+        [ -f "$pf" ] || continue
+        proj=$(basename "$pf" .md)
+        [ "$(project_isolation "$proj" 2>/dev/null)" = worktree ] || continue
+        wd=$(project_working_dir "$proj") || continue
+        top=$(git -C "$wd" rev-parse --show-toplevel 2>/dev/null) || continue
+        [ -z "${SEEN_TOP[$top]:-}" ] || continue
+        SEEN_TOP[$top]=1
+        pbase=$(project_field "$proj" 'Base Branch')
+        pbase="${pbase:-HEAD}"
+
+        cur=$(git -C "$top" branch --show-current 2>/dev/null || true)
+        upstream=$(git -C "$top" rev-parse --abbrev-ref '@{u}' 2>/dev/null || true)
+        ahead=null behind=null
+        if [ -n "$upstream" ]; then
+            read -r behind ahead < <(git -C "$top" rev-list --left-right --count '@{u}...HEAD' 2>/dev/null || echo "null null")
+        fi
+        dirty=$(git -C "$top" status --porcelain 2>/dev/null | grep -c . || true)
+        jq -cn --arg p "$proj" --arg path "$top" --arg b "$cur" --arg u "$upstream" \
+            --argjson a "${ahead:-null}" --argjson be "${behind:-null}" --argjson d "$dirty" \
+            'def opt: if . == "" then null else . end;
+            {project:$p, path:$path, branch:$b, upstream:($u|opt), ahead:$a, behind:$be, dirty:$d}' >> "$REPOS"
+
+        # Branches checked out somewhere other than the pipeline's own
+        # worktrees: a human's sibling checkout. `git branch -d` refuses them.
+        declare -A OUTSIDE=()
+        while IFS=$'\t' read -r wpath wbranch; do
+            case "$wpath" in "$top/$WORKTREE_DIRNAME"/*) continue ;; esac
+            OUTSIDE[$wbranch]="$wpath"
+        done < <(git -C "$top" worktree list --porcelain 2>/dev/null | awk '
+            /^worktree /{p=substr($0,10)} /^branch refs\/heads\//{print p "\t" substr($0,19)}')
+
+        ready=()
+        while IFS= read -r key; do
+            [ -n "$key" ] || continue
+            br="ai/$key"
+            base=$(branch_base "$top" "$key" "$pbase")
+            action=$(worktree_action "$top" "$key" "$base" "${LIVE[$key]:-0}" "${REVIEW_N[$key]:-0}")
+            commits=$(git -C "$top" cherry "$base" "$br" 2>/dev/null | grep -c '^+' || true)
+            files='[]'
+            conflicts=false conflict_files='[]'
+            if [ "$commits" -gt 0 ]; then
+                files=$(git -C "$top" diff --name-only "$base...$br" 2>/dev/null | jq -Rsc 'split("\n")|map(select(.!=""))')
+                rc=0; cf=$(merge_conflicts "$top" "$base" "$br") || rc=$?
+                [ "$rc" -eq 1 ] && conflicts=true && conflict_files=$(printf '%s' "$cf" | jq -Rsc 'split("\n")|map(select(.!=""))')
+                [ "$rc" -eq 2 ] && conflicts=null
+            fi
+            [ "$action" = merge ] && [ "$conflicts" = false ] && ready+=("$br")
+            last=$(git -C "$top" log -1 --format='%cs %s' "$br" 2>/dev/null || true)
+            jq -cn --arg p "$proj" --arg repo "$top" --arg br "$br" --arg base "$base" \
+                --arg act "$action" --argjson c "$commits" --argjson files "$files" \
+                --argjson conf "$conflicts" --argjson cfiles "$conflict_files" \
+                --arg last "$last" --arg out "${OUTSIDE[$br]:-}" \
+                --argjson live "${LIVE[$key]:-0}" --argjson rev "${REVIEW_N[$key]:-0}" \
+                'def opt: if . == "" then null else . end;
+                {project:$p, repo:$repo, branch:$br, base:$base, state:$act, commits:$c,
+                  last_commit:$last, files:$files, conflicts_with_base:$conf,
+                  conflict_files:$cfiles, conflicts_with:[], tasks_in_flight:$live,
+                  tasks_in_review:$rev, checked_out_at:($out|opt)}' >> "$BRANCHES"
+        done < <(git -C "$top" for-each-ref --format='%(refname:short)' refs/heads/ai/ 2>/dev/null | sed 's|^ai/||')
+        unset OUTSIDE
+
+        # Pairs of ready branches that conflict with EACH OTHER: each merges
+        # cleanly alone, but not one after the other.
+        n=${#ready[@]}
+        for ((i = 0; i < n; i++)); do
+            for ((j = i + 1; j < n; j++)); do
+                rc=0; merge_conflicts "$top" "${ready[$i]}" "${ready[$j]}" >/dev/null || rc=$?
+                [ "$rc" -eq 1 ] || continue
+                printf '%s\t%s\t%s\n' "$top" "${ready[$i]}" "${ready[$j]}" >> "$SCRATCH/pairs.tsv"
+            done
+        done
+    done
+fi
+
+# ── Suggestions ────────────────────────────────────────────────────────────
+# For each one: its target project, the task it came from, and whether that
+# task's branch has reached its base yet. A follow-up built on unmerged work
+# would start from the base without it. Fields are joined by the unit
+# separator, not a tab: a tab is IFS whitespace, so `read` would swallow an
+# empty first field (same trap as dtask's rows).
+origin_branch_state() {
+    local origin="$1" oproj="$2" done_file top key base pbase wd
+    done_file=$(find "$DONE_DIR" -maxdepth 1 -type f -name "*_${origin}.task.md" 2>/dev/null | sort | tail -n 1)
+    if [ -z "$done_file" ]; then
+        printf '\x1f%s\n' "origin-$(locate_dep_slug "$origin")"
+        return
+    fi
+    oproj=$(canonical_project "${oproj:-$(project_from_task "$done_file")}" 2>/dev/null || true)
+    if [ "$(project_isolation "$oproj" 2>/dev/null)" != worktree ]; then
+        printf '\x1fshared\n'
+        return
+    fi
+    wd=$(project_working_dir "$oproj") || { printf '\x1funknown\n'; return; }
+    top=$(git -C "$wd" rev-parse --show-toplevel 2>/dev/null) || { printf '\x1funknown\n'; return; }
+    # done/ names a task <timestamp>_<original-name>.task.md; worktree_key
+    # derives a key from the NAME when the task has no ## Brief, so it must
+    # see the original name. A symlink under that name gives it both.
+    ln -sf "$done_file" "$SCRATCH/$origin.md"
+    key=$(worktree_key "$SCRATCH/$origin.md" 2>/dev/null) || { printf '\x1funknown\n'; return; }
+    pbase=$(project_field "$oproj" 'Base Branch')
+    base=$(branch_base "$top" "$key" "${pbase:-HEAD}")
+    if ! git -C "$top" show-ref --verify --quiet "refs/heads/ai/$key"; then
+        printf 'ai/%s\x1fdeleted\n' "$key"
+    elif branch_unmerged "$top" "ai/$key" "$base"; then
+        printf 'ai/%s\x1funmerged\n' "$key"
+    else
+        printf 'ai/%s\x1fmerged\n' "$key"
+    fi
+}
+
+if [ -d "$SUGGEST_DIR" ]; then
+    for f in "$SUGGEST_DIR"/*.md; do
+        [ -f "$f" ] || continue
+        slug=$(basename "$f" .md)
+        proj=$(project_from_task "$f")
+        [ -n "$proj" ] || proj=$(field_from_task Project "$f" | tr -d '`')
+        title=$(grep -m1 '^# ' "$f" | sed 's/^# //' || true)
+        origin="" oproj="" obranch="" ostate=""
+        line=$(grep -m1 "^Suggested after '" "$f" || true)
+        if [ -n "$line" ]; then
+            origin=$(printf '%s' "$line" | sed -n "s/^Suggested after '\([^']*\)'.*/\1/p")
+            oproj=$(printf '%s' "$line" | sed -n "s/.* completed in '\([^']*\)'.*/\1/p")
+            [ -n "$origin" ] && IFS=$'\x1f' read -r obranch ostate < <(origin_branch_state "$origin" "$oproj")
+        fi
+        loc=$(locate_dep_slug "$slug")
+        [ "$loc" = missing ] && loc=""
+        jq -cn --arg file "$(basename "$f")" --arg t "$title" --arg p "$proj" \
+            --arg o "$origin" --arg op "$oproj" --arg ob "$obranch" --arg os "$ostate" \
+            --arg loc "$loc" --argjson age "$(age_days "$f")" \
+            'def opt: if . == "" then null else . end;
+            {file:$file, title:$t, project:$p, origin:($o|opt),
+              origin_project:($op|opt), origin_branch:($ob|opt),
+              origin_branch_state:($os|opt), age_days:$age,
+              same_slug_in:($loc|opt)}' >> "$SUGG"
+    done
+fi
+
+# ── review/ ────────────────────────────────────────────────────────────────
+if [ -d "$REVIEW_DIR" ]; then
+    for f in "$REVIEW_DIR"/*.md; do
+        [ -f "$f" ] || continue
+        b=$(basename "$f" .md)
+        prop=false
+        [ -f "$REVIEW_DIR/$b.proposal" ] && prop=true
+        jq -cn --arg t "$b" --arg p "$(project_from_task "$f")" --argjson age "$(age_days "$f")" \
+            --argjson prop "$prop" --arg r "$(retries_from_task "$f" 2>/dev/null || echo 0)" \
+            '{task:$t, project:$p, age_days:$age, retries:($r|tonumber? // 0), proposal:$prop}' >> "$REVIEW"
+    done
+fi
+
+# ── inbox/: dependencies and preconditions ─────────────────────────────────
+while IFS=$'\t' read -r t dep loc; do
+    [ -n "$t" ] || continue
+    jq -cn --arg t "$t" --arg d "$dep" --arg l "$loc" '{task:$t, depends_on:$d, location:$l}' >> "$BLOCKED"
+done < <(blocked_inbox_tasks)
+
+if [ -d "$PRECONDITION_DIR" ]; then
+    for m in "$PRECONDITION_DIR"/*; do
+        [ -f "$m" ] || continue
+        b=$(basename "$m")
+        # A marker is meaningful only while its task is still queued.
+        [ -f "$INBOX/$b.md" ] || continue
+        jq -cn --arg t "$b" --arg s "$(sed -n 's/^since: //p' "$m" | head -n1)" \
+            --arg c "$(sed -n 's/^command: //p' "$m" | head -n1)" --arg e "$(sed -n 's/^exit: //p' "$m" | head -n1)" \
+            '{task:$t, since:$s, command:$c, exit:$e}' >> "$PRECOND"
+    done
+fi
+INBOX_N=$(find "$INBOX" -maxdepth 1 -type f -name '*.md' 2>/dev/null | wc -l)
+
+# ── Assemble ───────────────────────────────────────────────────────────────
+pairs='[]'
+[ -s "$SCRATCH/pairs.tsv" ] && pairs=$(jq -Rsc 'split("\n")|map(select(.!="")|split("\t")|{repo:.[0],a:.[1],b:.[2]})' < "$SCRATCH/pairs.tsv")
+
+DOC=$(jq -n \
+    --arg gen "$(date '+%Y-%m-%d %H:%M')" \
+    --slurpfile repos "$REPOS" --slurpfile br "$BRANCHES" --slurpfile sg "$SUGG" \
+    --slurpfile rv "$REVIEW" --slurpfile bl "$BLOCKED" --slurpfile pc "$PRECOND" \
+    --argjson pairs "$pairs" --argjson inbox "$INBOX_N" '
+    {generated:$gen,
+     repos:$repos,
+     branches:($br | map(. as $b | .conflicts_with =
+        [ $pairs[] | select(.repo == $b.repo and (.a == $b.branch or .b == $b.branch))
+                   | if .a == $b.branch then .b else .a end ])),
+     suggestions:$sg,
+     review:$rv,
+     inbox:{count:$inbox, blocked:$bl, preconditions:$pc}}')
+
+if [ "$FORMAT" = json ]; then
+    printf '%s\n' "$DOC"
+    exit 0
+fi
+
+# ── Text rendering (from the same document, so both forms always agree) ────
+printf '%s\n' "$DOC" | jq -r '
+def none(a): if (a|length) == 0 then ["  (none)"] else a end;
+def tilde: sub("^" + env.HOME; "~");
+"ai-housekeep  " + .generated,
+"",
+"READY TO MERGE",
+(none([.branches[] | select(.state == "merge") |
+   "  " + .project + "  " + .branch + " -> " + .base + "  (" + (.commits|tostring) + " commit"
+   + (if .commits == 1 then "" else "s" end) + ", " + (.files|length|tostring) + " files)"
+   + (if .conflicts_with_base == true then "  CONFLICTS with " + .base + ": " + (.conflict_files|join(", "))
+      elif .conflicts_with_base == null then "  conflict check failed"
+      elif (.conflicts_with|length) > 0 then "  conflicts with " + (.conflicts_with|join(", "))
+      else "" end)])[]),
+"",
+"OTHER UNMERGED BRANCHES",
+(none([.branches[] | select(.state != "merge" and .state != "done") |
+   "  " + .project + "  " + .branch + "  [" + .state + "]  "
+   + (.tasks_in_flight|tostring) + " in flight, " + (.tasks_in_review|tostring) + " in review"])[]),
+"",
+"MERGED, CAN BE DELETED",
+(none([.branches[] | select(.state == "done") |
+   "  " + .project + "  " + .branch
+   + (if .checked_out_at then "  (checked out at " + (.checked_out_at|tilde) + ", keep)" else "" end)])[]),
+"",
+"REPOSITORIES",
+(none([.repos[] | "  " + .project + "  " + (.path|tilde) + "  on " + .branch
+   + (if .upstream then "  ahead " + (.ahead|tostring) + " / behind " + (.behind|tostring) + " " + .upstream
+      else "  no upstream" end)
+   + (if .dirty > 0 then "  " + (.dirty|tostring) + " uncommitted" else "" end)])[]),
+"",
+"SUGGESTIONS (" + (.suggestions|length|tostring) + ")",
+(none([.suggestions[] | "  " + .file + "  [" + .project + ", " + (.age_days|tostring) + "d]"
+   + (if .origin_branch_state == "unmerged" then "  waits on " + .origin_branch
+      elif (.origin_branch_state // "") | startswith("origin-") then
+        "  origin task " + (.origin_branch_state|ltrimstr("origin-"))
+      elif .origin_branch_state then "  origin " + .origin_branch_state else "" end)
+   + (if .same_slug_in then "  SAME SLUG IN " + .same_slug_in else "" end)])[]),
+"",
+"REVIEW",
+(none([.review[] | "  " + .task + "  [" + (.age_days|tostring) + "d, retries " + (.retries|tostring) + "]"
+   + (if .proposal then "  proposal ready" else "" end)])[]),
+"",
+"INBOX (" + (.inbox.count|tostring) + ")",
+(none([(.inbox.blocked[] | "  " + .task + "  blocked: " + .depends_on + " is " + .location),
+       (.inbox.preconditions[] | "  " + .task + "  precondition failing since " + .since + " (exit " + .exit + ")")])[])
+'

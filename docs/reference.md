@@ -25,12 +25,13 @@ Requires `bash`, `tmux`, `jq`, `flock`, `timeout`, and each provider's CLI on
 | `dtask` | `dtask` | Read-only dashboard of the whole tree, across every runner. | `-w` |
 | `ai-history` | `ai-history` | What was done on a project and where it stands. Facts are rebuilt on each run; only the summary paragraph is written by an agent and cached. | `PROJECT`, `--facts`, `--refresh`, `-n N` |
 | `ai-propose` | `ai-propose` | Draft the task-file fix for a task in `review/`, and apply it on request. Started by `ai-task` automatically; install the symlink only to run it by hand. | `SLUG`, `--apply SLUG`, `--context SLUG` |
+| `ai-housekeep` | `ai-housekeep` | Read-only clean-up facts: branches ready to merge and what conflicts, merged branches to delete, repositories ahead or behind, what each suggestion waits on, review/ and stuck inbox tasks. No agent call, writes nothing. | `--json` |
 | `ai-ask` | `ai-ask` | Ask one agent a question about its own work, answered from its charter and its routines' state. Writes nothing. | `AGENT QUESTION`, `AGENT --context` |
 
 Supporting files: `lib.sh` (shared helpers, sourced, names no vendor) and
 `providers/<runner>.sh` (the only files that name a vendor).
 
-Only `init`, `dtask`, `ai-agent`, `ai-history --facts` and
+Only `init`, `dtask`, `ai-agent`, `ai-housekeep`, `ai-history --facts` and
 `ai-scheduled --dry-run` are safe to point at a tree you care about while
 testing: they make no agent call and move no task. `ai-history` and `ai-ask`
 make one agent call but move no task either: `ai-history` writes only its
@@ -338,6 +339,41 @@ whether it still has to be merged into its base.
 - Runner and model: `history_runner`, `history_model`
   ([configuration](configuration.md#project-history-ai-history)).
 
+## ai-housekeep
+
+```sh
+ai-housekeep           # text report
+ai-housekeep --json    # the same facts as one JSON document
+```
+
+The checks to run before a clean-up ("merge these, promote those, delete
+that"), in one pass. It covers every project with `## Isolation: worktree`
+for branches and repositories, and every project for the rest:
+
+- **READY TO MERGE**: each `ai/` branch with work its base does not have,
+  with its commit and file counts. It says when the branch conflicts with its
+  base, and which other ready branches it conflicts with (each merges cleanly
+  alone, but not one after the other). "Merged" means patch-equivalent, the
+  same rule `dtask` uses, and the base is the one recorded for the branch.
+- **OTHER UNMERGED BRANCHES**: branches whose brief still has a task in flight
+  or in review.
+- **MERGED, CAN BE DELETED**: branches with nothing left to merge. A branch
+  checked out in a sibling worktree is marked `keep`.
+- **REPOSITORIES**: the current branch, ahead and behind its upstream as of the
+  last fetch (it never fetches), and uncommitted files.
+- **SUGGESTIONS**: for each one, the task it came from and whether that task's
+  branch is merged yet (`waits on ai/<key>` when it is not, so the follow-up
+  would start without it), its age, and `SAME SLUG IN <dir>` when a task with
+  the same slug is already in the pipeline.
+- **REVIEW** and **INBOX**: tasks in `review/` with their age, retries and
+  whether a proposal is ready; inbox tasks blocked by a dependency or waiting
+  on a precondition.
+
+It writes nothing anywhere. The conflict check runs `git merge-tree` with a
+temporary object directory, so the repository does not even gain a loose
+object. It does not judge whether a suggestion is still true in the code:
+that is the job of a routine that reads this output.
+
 ## ai-ask
 
 ```sh
@@ -495,4 +531,5 @@ bash tests/test_worktree.sh                # worktree helpers
 bash tests/test_history.sh                 # ai-history
 bash tests/test_agents_view.sh             # dtask AGENTS section
 bash tests/test_ask.sh                     # ai-ask
+bash tests/test_housekeep.sh               # ai-housekeep
 ```

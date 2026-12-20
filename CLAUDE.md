@@ -61,6 +61,7 @@ That is the whole architectural bet: the previous generation had `~/tasks/` and
 | `dtask` | read-only dashboard across every runner (plus a `WORKTREES` section when a project opts into worktree isolation, and an `AGENTS` section when routines are defined). |
 | `ai-history` | per-project history and current state. Facts rebuilt on each run; one cached agent paragraph in `$TASKS_DIR/.history/`, its only write. |
 | `ai-ask` | ask one agent about its own work, from its charter and its routines' state. One agent call, writes nothing. |
+| `ai-housekeep` | read-only clean-up facts: mergeable and conflicting `ai/` branches, merged ones to delete, repo ahead/behind, what each suggestion waits on, review/ and stuck inbox. No agent call, writes nothing. |
 | `ai-propose` | draft the task-file fix for a task in `review/` (started by `ai-task`, detached); `--apply` applies the checked edits. Writes only `review/<task>.proposal[.json]` and, on `--apply`, the task files of that brief. |
 | `agents/CONTRACT.md` | the agent-layer contract: layout, headers, the three permission levels, and a worked example. **The only thing under `agents/`:** this repo ships no agents, see The agent layer. |
 | `<agents-root>/<agent>/AGENT.md` | one agent's charter: `## Domain`, `## Sources`, `## Permission-Ceiling`. Lives wherever `agents_dir` resolves. |
@@ -614,6 +615,30 @@ error body could plausibly contain is **broad**, not strong.
   `tests/test_review_views.sh`.
 - **`dtask` is the only script here safe to run against the live tree,** because
   it is read-only: no agent call, no file move, no write into `$TASKS_DIR`.
+  (`ai-housekeep` shares that property; see below.)
+- **`ai-housekeep` is facts only, and must stay read-only all the way into the
+  repositories.** Added 2026-12-16 so a routine can prepare a clean-up (merge,
+  delete, promote) without a human re-running the same checks by hand; the
+  judgment of whether a suggestion is still true belongs to that routine, not
+  here. Four things to keep right:
+  - **The conflict check must not write objects.** `git merge-tree
+    --write-tree` writes the merged trees and blobs, so `merge_conflicts`
+    points `GIT_OBJECT_DIRECTORY` at a scratch directory with the real one as
+    `GIT_ALTERNATE_OBJECT_DIRECTORIES`. `tests/test_housekeep.sh` compares
+    `count-objects` before and after, and fails if the override is removed
+    (checked by mutation).
+  - **`worktree_key` needs the task's ORIGINAL name.** A done file is
+    `<timestamp>_<name>.task.md`, and for a task with no `## Brief` the key is
+    derived from the name, so the suggestion's origin is resolved through a
+    scratch symlink named `<name>.md`. Passing the done path directly yields a
+    key with the timestamp and `.task` in it, and every branch reads `deleted`.
+  - **jq: never `select()` an optional field inside an object constructor.**
+    An empty `select` drops the WHOLE object, so every row with one empty
+    field silently vanished (the first live run reported a quiet pipeline
+    with 16 branches and 21 suggestions in it). Use the local `opt` helper,
+    which maps `""` to `null`.
+  - **Rows read back with `read` are joined by `\x1f`**, for the same reason as
+    dtask point 6: an empty leading field joined by a tab is swallowed.
 
 ## Worktree isolation (`## Isolation: worktree`)
 
